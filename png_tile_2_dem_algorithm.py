@@ -122,6 +122,17 @@ def decode_gsi_png(img_arr):
     height[mask_high] = (x[mask_high] - (1 << 24)) * 0.01
     return height
 
+def decode_terrarium(img_arr):
+    """Terrarium形式 (Mapterhorn) のデコード"""
+    r = img_arr[:, :, 0].astype(np.float32)
+    g = img_arr[:, :, 1].astype(np.float32)
+    b = img_arr[:, :, 2].astype(np.float32)
+    height = (r * 256.0 + g + b / 256.0) - 32768.0
+    if img_arr.shape[2] == 4:
+        a = img_arr[:, :, 3]
+        height[a == 0] = np.nan
+    return height
+
 def decode_qmap_rgb(img_arr):
     """Q地図形式のデコード"""
     r = img_arr[:, :, 0].astype(np.float32)
@@ -165,7 +176,7 @@ def process_single_tile_composite(args):
             source = next(s for s in active_sources if s["key"] == src_key)
             
             needs_quad_crop = False
-            if src_key in ["qmap", "nagano-ringyo", "nagano-sabou"]:
+            if src_key in ["qmap", "nagano-ringyo", "nagano-sabou", "mapterhorn"]:
                 # 512px仕様に合わせて、1つ上のズームレベルのURLを取得する
                 req_z = z - 1
                 req_x = x // 2
@@ -265,75 +276,72 @@ def process_single_tile_composite(args):
                 pass # QGIS 4.0 (PyQt6) では不要なためスキップ
             img_arr = np.array(ptr).reshape(height, width, 4)
             
-            if src_key == "qmap": return decode_qmap_rgb(img_arr)
+            if src_key == "mapterhorn": return decode_terrarium(img_arr)
+            elif src_key == "qmap": return decode_qmap_rgb(img_arr)
             elif source["xy_order"] == "yx": return decode_gsj_png(img_arr)
             else: return decode_gsi_png(img_arr)
 
     def get_scaled_dem(src_key, target_bx, target_by, target_z):
-            """改良版：マスクを使用した正規化バイリニア補間"""
+            """改良版：自動ズームフォールバック付き正規化バイリニア補間"""
             source = next(s for s in active_sources if s["key"] == src_key)
             src_z = source["zoom"]
             
-            if src_z == target_z:
-                return fetch_and_decode(src_key, target_bx, target_by, target_z)
+            # Mapterhornの場合は設定ズームから9まで順に下げて親タイルを探す
+            attempt_z_list = range(src_z, 8, -1) if src_key == "mapterhorn" else [src_z]
             
-            elif src_z > target_z:
-                # --- 高解像度ソースを縮小して結合する場合 ---
-                shift = src_z - target_z
-                scale = 1 << shift
-                sub_tile_res = tile_size // scale
-                full_res_dem = np.full((tile_size, tile_size), np.nan, dtype=np.float32)
+            for current_z in attempt_z_list:
+                if current_z == target_z:
+                    res = fetch_and_decode(src_key, target_bx, target_by, target_z)
+                    if res is not None and not np.isnan(res).all():
+                        return res
                 
-                any_data = False
-                for dx in range(scale):
-                    for dy in range(scale):
-                        sub_dem = fetch_and_decode(src_key, (target_bx << shift) + dx, (target_by << shift) + dy, src_z)
-                        if sub_dem is not None:
-                            any_data = True
-                            # ★ここから修正：マスクを用いた正規化
-                            mask = (~np.isnan(sub_dem)).astype(np.float32)
-                            data_only = np.nan_to_num(sub_dem, nan=0.0)
-                            
-                            # Pillowを使わずにNumpyでリサイズ
-                            res_val = resize_array_bilinear(data_only, (sub_tile_res, sub_tile_res))
-                            res_mask = resize_array_bilinear(mask, (sub_tile_res, sub_tile_res))
-                            
-                            # マスクで割ることで境界の値を補正（0除算回避）
-                            with np.errstate(divide='ignore', invalid='ignore'):
-                                res_dem = np.where(res_mask > 0.01, res_val / res_mask, np.nan)
-                            
-                            full_res_dem[dy*sub_tile_res:(dy+1)*sub_tile_res, dx*sub_tile_res:(dx+1)*sub_tile_res] = res_dem
-                return full_res_dem if any_data else None
-                
-            else:
-                # --- 低解像度ソースを拡大して切り出す場合 ---
-                shift = target_z - src_z
-                scale = 1 << shift
-                src_x, src_y = target_bx >> shift, target_by >> shift
-                parent_dem = fetch_and_decode(src_key, src_x, src_y, src_z)
-                if parent_dem is None: return None
-                
-                # ★ここから修正：マスクを用いた正規化
-                mask = (~np.isnan(parent_dem)).astype(np.float32)
-                data_only = np.nan_to_num(parent_dem, nan=0.0)
-                
-                # 拡大リサイズ(Pillowを使わずにNumpyで)
-                big_val = resize_array_bilinear(data_only, (tile_size * scale, tile_size * scale))
-                big_mask = resize_array_bilinear(mask, (tile_size * scale, tile_size * scale))
-                
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    big_dem = np.where(big_mask > 0.01, big_val / big_mask, np.nan)
-                
-                dx, dy = target_bx & (scale - 1), target_by & (scale - 1)
-                return big_dem[dy*tile_size:(dy+1)*tile_size, dx*tile_size:(dx+1)*tile_size]
+                elif current_z > target_z:
+                    # --- 高解像度ソースを縮小して結合する場合 ---
+                    shift = current_z - target_z
+                    scale = 1 << shift
+                    sub_tile_res = tile_size // scale
+                    full_res_dem = np.full((tile_size, tile_size), np.nan, dtype=np.float32)
+                    
+                    any_data = False
+                    for dx in range(scale):
+                        for dy in range(scale):
+                            sub_dem = fetch_and_decode(src_key, (target_bx << shift) + dx, (target_by << shift) + dy, current_z)
+                            if sub_dem is not None and not np.isnan(sub_dem).all():
+                                any_data = True
+                                mask = (~np.isnan(sub_dem)).astype(np.float32)
+                                data_only = np.nan_to_num(sub_dem, nan=0.0)
+                                res_val = resize_array_bilinear(data_only, (sub_tile_res, sub_tile_res))
+                                res_mask = resize_array_bilinear(mask, (sub_tile_res, sub_tile_res))
+                                with np.errstate(divide='ignore', invalid='ignore'):
+                                    res_dem = np.where(res_mask > 0.01, res_val / res_mask, np.nan)
+                                full_res_dem[dy*sub_tile_res:(dy+1)*sub_tile_res, dx*sub_tile_res:(dx+1)*sub_tile_res] = res_dem
+                    if any_data: return full_res_dem
+                    
+                else:
+                    # --- 低解像度ソースを拡大して切り出す場合 ---
+                    shift = target_z - current_z
+                    scale = 1 << shift
+                    src_x, src_y = target_bx >> shift, target_by >> shift
+                    parent_dem = fetch_and_decode(src_key, src_x, src_y, current_z)
+                    if parent_dem is not None and not np.isnan(parent_dem).all():
+                        mask = (~np.isnan(parent_dem)).astype(np.float32)
+                        data_only = np.nan_to_num(parent_dem, nan=0.0)
+                        big_val = resize_array_bilinear(data_only, (tile_size * scale, tile_size * scale))
+                        big_mask = resize_array_bilinear(mask, (tile_size * scale, tile_size * scale))
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            big_dem = np.where(big_mask > 0.01, big_val / big_mask, np.nan)
+                        dx, dy = target_bx & (scale - 1), target_by & (scale - 1)
+                        return big_dem[dy*tile_size:(dy+1)*tile_size, dx*tile_size:(dx+1)*tile_size]
+            
+            return None # 全てのズームレベルで取得失敗した場合
 
     # --- 合成ステップ ---
     # 1. プライマリ
     res = get_scaled_dem(primary_key, bx, by, BASE_Z)
     if res is not None: composite_dem[:] = res
     
-    # 2. Q地図補完 (プライマリがQ地図でない場合)
-    if primary_key != "qmap" and np.isnan(composite_dem).any():
+    # 2. Q地図補完 (プライマリがQ地図・Mapterhornでない場合)
+    if primary_key not in ["qmap", "mapterhorn"] and np.isnan(composite_dem).any():
         res = get_scaled_dem("qmap", bx, by, BASE_Z)
         if res is not None:
             mask = np.isnan(composite_dem)
@@ -342,14 +350,15 @@ def process_single_tile_composite(args):
     # ★追加: フォールバック（5m等）で穴埋めされる「前」に、高解像度データが全く取れなかったかを判定
     high_res_missing = bool(np.isnan(composite_dem).all())
 
-    # 3. フォールバック
-    fallbacks = ["fallback_dem5a", "fallback_dem5b", "fallback_dem5c", "fallback_dem10b"]
-    for fb in fallbacks:
-        if not np.isnan(composite_dem).any(): break
-        res = get_scaled_dem(fb, bx, by, BASE_Z)
-        if res is not None:
-            mask = np.isnan(composite_dem)
-            composite_dem[mask] = res[mask]
+    # 3. フォールバック (Mapterhorn以外の場合のみ実行)
+    if primary_key != "mapterhorn":
+        fallbacks = ["fallback_dem5a", "fallback_dem5b", "fallback_dem5c", "fallback_dem10b"]
+        for fb in fallbacks:
+            if not np.isnan(composite_dem).any(): break
+            res = get_scaled_dem(fb, bx, by, BASE_Z)
+            if res is not None:
+                mask = np.isnan(composite_dem)
+                composite_dem[mask] = res[mask]
 
     # 出力
     h_filled = np.where(np.isnan(composite_dem), nodata, composite_dem).astype(np.float32)
@@ -384,6 +393,7 @@ class PngTile2DemAlgorithm(QgsProcessingAlgorithm):
         {"key": "qmap", "name": "基盤地図情報1ｍメッシュ【Q地図】", "zoom": 17, "url": "https://qchizu3.xsrv.jp/mapdata/d52001/{z}/{x}/{y}.webp", "xy_order": "xy"},
         {"key": "chiriin", "name": "基盤地図情報1ｍメッシュ【地理院】", "zoom": 17, "url": "https://cyberjapandata.gsi.go.jp/xyz/dem1a_png/{z}/{x}/{y}.png", "xy_order": "xy"},
         {"key": "sansouken", "name": "基盤地図情報1ｍメッシュ【産総研】", "zoom": 17, "url": "https://gbank.gsj.jp/seamless/elev2/gsidem1a/{z}/{x}/{y}.webp", "xy_order": "xy"},
+        {"key": "mapterhorn", "name": "Mapterhorn世界標高", "zoom": 17, "url": "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp", "xy_order": "xy"},
         {"key": "miyagi", "name": "宮城県0.5mメッシュ【林野庁】", "zoom": 18, "url": "https://forestgeo.info/opendata/4_miyagi/dem_2023/{z}/{x}/{y}.png", "xy_order": "xy"},
         {"key": "yamagata", "name": "山形県（庄内森林計画区）0.5mメッシュ【林野庁】", "zoom": 18, "url": "https://rinya-tiles.geospatial.jp/dem_028_2025/{z}/{x}/{y}.png", "xy_order": "xy"},
         {"key": "tochigi", "name": "2021〜2022年栃木県0.5mメッシュ【産総研】", "zoom": 18, "url": "https://tiles.gsj.jp/tiles/elev/tochigi/{z}/{y}/{x}.png", "xy_order": "yx"},
