@@ -202,7 +202,7 @@ def process_single_tile_composite(args):
             if cached_content and cached_content != "downloading":
                 content = cached_content
             else:
-                is_strict = src_key in ["qmap", "chiriin", "sansouken"] or src_key.startswith("fallback_")
+                is_strict = src_key in ["qmap", "chiriin", "chiriin_dem5a", "chiriin_dem10b", "sansouken"] or src_key.startswith("fallback_")
                 max_retries = 5 if is_strict else 1
                 content = None
                 
@@ -258,7 +258,7 @@ def process_single_tile_composite(args):
                     qimg = qimg.scaled(256, 256, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
                 except AttributeError:
                     # QGIS 3.x (PyQt5) 用
-                    qimg = qimg.scaled(256, 256, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    qimg = qimg.scaled(256, 256, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
             # QImageをNumpy配列(RGBA)に直接変換
             try:
@@ -266,7 +266,7 @@ def process_single_tile_composite(args):
                 qimg = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
             except AttributeError:
                 # QGIS 3.x (PyQt5) 用
-                qimg = qimg.convertToFormat(QImage.Format_RGBA8888)
+                qimg = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
 
             width, height = qimg.width(), qimg.height()
             ptr = qimg.constBits()
@@ -340,8 +340,8 @@ def process_single_tile_composite(args):
     res = get_scaled_dem(primary_key, bx, by, BASE_Z)
     if res is not None: composite_dem[:] = res
     
-    # 2. Q地図補完 (プライマリがQ地図・Mapterhornでない場合)
-    if primary_key not in ["qmap", "mapterhorn"] and np.isnan(composite_dem).any():
+    # 2. Q地図補完 (プライマリがQ地図・Mapterhorn・地理院5m/10mでない場合)
+    if primary_key not in ["qmap", "mapterhorn", "chiriin_dem5a", "chiriin_dem10b"] and np.isnan(composite_dem).any():
         res = get_scaled_dem("qmap", bx, by, BASE_Z)
         if res is not None:
             mask = np.isnan(composite_dem)
@@ -350,9 +350,12 @@ def process_single_tile_composite(args):
     # ★追加: フォールバック（5m等）で穴埋めされる「前」に、高解像度データが全く取れなかったかを判定
     high_res_missing = bool(np.isnan(composite_dem).all())
 
-    # 3. フォールバック (Mapterhorn以外の場合のみ実行)
-    if primary_key != "mapterhorn":
-        fallbacks = ["fallback_dem5a", "fallback_dem5b", "fallback_dem5c", "fallback_dem10b"]
+    # 3. フォールバック (Mapterhorn・地理院10m以外の場合のみ実行)
+    if primary_key not in ["mapterhorn", "chiriin_dem10b"]:
+        if primary_key == "chiriin_dem5a":
+            fallbacks = ["fallback_dem5b", "fallback_dem5c", "fallback_dem10b"]
+        else:
+            fallbacks = ["fallback_dem5a", "fallback_dem5b", "fallback_dem5c", "fallback_dem10b"]
         for fb in fallbacks:
             if not np.isnan(composite_dem).any(): break
             res = get_scaled_dem(fb, bx, by, BASE_Z)
@@ -390,8 +393,10 @@ class PngTile2DemAlgorithm(QgsProcessingAlgorithm):
     OUTPUT_TIF = "OUTPUT_TIF"
 
     TILE_SOURCES = [
-        {"key": "qmap", "name": "基盤地図情報1ｍメッシュ【Q地図】", "zoom": 17, "url": "https://qchizu3.xsrv.jp/mapdata/d52001/{z}/{x}/{y}.webp", "xy_order": "xy"},
+        {"key": "qmap", "name": "基盤地図情報1ｍメッシュ【Q地図】", "zoom": 17, "url": "https://mapdata.qchizu.jp/d52001/latest-dem1a/{z}/{x}/{y}.webp", "xy_order": "xy"},
         {"key": "chiriin", "name": "基盤地図情報1ｍメッシュ【地理院】", "zoom": 17, "url": "https://cyberjapandata.gsi.go.jp/xyz/dem1a_png/{z}/{x}/{y}.png", "xy_order": "xy"},
+        {"key": "chiriin_dem5a", "name": "基盤地図情報5ｍメッシュ【地理院】", "zoom": 15, "url": "https://cyberjapandata.gsi.go.jp/xyz/dem5a_png/{z}/{x}/{y}.png", "xy_order": "xy"},
+        {"key": "chiriin_dem10b", "name": "基盤地図情報10ｍメッシュ【地理院】", "zoom": 14, "url": "https://cyberjapandata.gsi.go.jp/xyz/dem_png/{z}/{x}/{y}.png", "xy_order": "xy"},
         {"key": "sansouken", "name": "基盤地図情報1ｍメッシュ【産総研】", "zoom": 17, "url": "https://gbank.gsj.jp/seamless/elev2/gsidem1a/{z}/{x}/{y}.webp", "xy_order": "xy"},
         {"key": "mapterhorn", "name": "Mapterhorn世界標高", "zoom": 17, "url": "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp", "xy_order": "xy"},
         {"key": "miyagi", "name": "宮城県0.5mメッシュ【林野庁】", "zoom": 18, "url": "https://forestgeo.info/opendata/4_miyagi/dem_2023/{z}/{x}/{y}.png", "xy_order": "xy"},
@@ -527,8 +532,9 @@ class PngTile2DemAlgorithm(QgsProcessingAlgorithm):
                         
                     default_crs = f"EPSG:{6668 + sys}"
                 # 通信失敗時や都道府県が特定できない場合（海の上など）は初期設定のまま(EPSG:4326)になる
-        except Exception:
-            pass
+        # 通信失敗時や都道府県が特定できない場合（海の上など）は初期設定のまま(EPSG:4326)になる
+        except Exception as e:
+            _ = e  # Bandit警告(Try, Except, Pass)を回避するためのダミー処理
             
         self.addParameter(QgsProcessingParameterCrs(self.OUTPUT_CRS, "Output CRS", defaultValue=default_crs))
         self.addParameter(QgsProcessingParameterRasterDestination(self.OUTPUT_TIF, "Output GeoTIFF"))

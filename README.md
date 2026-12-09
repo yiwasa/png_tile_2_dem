@@ -67,6 +67,7 @@ PngTile2Dem は、日本国内の様々な機関（国土地理院、産総研�
 
 ## ライセンス
 
+MIT ライセンスで公開しています。  
 詳細は `LICENSE` を参照してください。
 
 ---
@@ -247,6 +248,7 @@ The plugin automates the following steps:
 
 ## License
 
+This plugin is released under the MIT License.  
 See `LICENSE` for details.
 
 ---
